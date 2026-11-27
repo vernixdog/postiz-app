@@ -40,11 +40,16 @@ import { stripHtmlValidation } from '@gitroom/helpers/utils/strip.html.validatio
 import { Rules } from '@gitroom/nestjs-libraries/chat/rules.description.decorator';
 import { hasExtension } from '@gitroom/helpers/utils/has.extension';
 
-async function reduceImageBySize(url: string, maxSizeKB = 976) {
+async function reduceImageBySize(
+  url: string,
+  maxSizeKB = 976,
+  download: { timeout?: number; maxContentLength?: number } = {}
+) {
   try {
     // Fetch the image from the URL
     const response = await getSsrfSafeAxios().get(url, {
       responseType: 'arraybuffer',
+      ...download,
     });
     let imageBuffer = Buffer.from(response.data);
 
@@ -75,6 +80,32 @@ async function reduceImageBySize(url: string, maxSizeKB = 976) {
   }
 }
 
+// Page metadata lives in <head>, so a link card never needs more than the
+// start of the page - and a huge or endless response can't exhaust memory.
+const LINK_CARD_MAX_HTML_BYTES = 512 * 1024;
+const LINK_CARD_MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+
+async function readStartOfBody(response: Response, maxBytes: number) {
+  const reader = response.body?.getReader();
+  if (!reader) {
+    return '';
+  }
+
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  while (size < maxBytes) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    chunks.push(value);
+    size += value.length;
+  }
+  await reader.cancel().catch(() => undefined);
+
+  return Buffer.concat(chunks).subarray(0, maxBytes).toString('utf8');
+}
+
 // Builds the website card (app.bsky.embed.external) the Bluesky app shows when
 // a link is pasted: Open Graph title, description and image of the page, with
 // the <title> tag as fallback. Never throws - a page that can't be read or has
@@ -98,7 +129,9 @@ async function buildLinkCard(
       return null;
     }
 
-    const { document } = new JSDOM(await response.text()).window;
+    const { document } = new JSDOM(
+      await readStartOfBody(response, LINK_CARD_MAX_HTML_BYTES)
+    ).window;
     const meta = (name: string) =>
       document
         .querySelector(`meta[property="${name}"], meta[name="${name}"]`)
@@ -118,7 +151,9 @@ async function buildLinkCard(
     if (imageUrl) {
       try {
         const { buffer } = await reduceImageBySize(
-          new URL(imageUrl, response.url || url).toString()
+          new URL(imageUrl, response.url || url).toString(),
+          undefined,
+          { timeout: 10000, maxContentLength: LINK_CARD_MAX_IMAGE_BYTES }
         );
         setHeartbeatDetails('bluesky: upload blob');
         thumb = (await agent.uploadBlob(new Blob([buffer]))).data.blob;
